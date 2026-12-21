@@ -2,7 +2,6 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   applyRandomSuffix,
-  authorizeBlobWriteRequest,
   blobErrorResponse,
   createBlobMetadata,
   defineHandler,
@@ -16,11 +15,11 @@ import {
   storeMetaPath,
   storePath,
   validateIfMatchHeaders,
-  isPresignedUrlRequest,
   writeBlob,
   writeText,
 } from './common.ts';
-import { assertPresignedPutConstraints, headersForPresignedPut, verifyPresignedRequest } from '../presign.ts';
+import { assertClientUploadConstraints, authorizeUpload } from './upload.ts';
+import { assertPresignedPutConstraints } from '../presign.ts';
 
 const MPU_DIR = '.mpu';
 
@@ -35,14 +34,7 @@ export default defineHandler({
 
     if (action === 'create') {
       const requestedPathname = pathnameFromRequest(url);
-      const isPresigned = isPresignedUrlRequest(url);
-      if (isPresigned) {
-        ctx.presign = verifyPresignedRequest(url, 'put', { pathname: requestedPathname });
-      } else {
-        const forbidden = authorizeBlobWriteRequest(request, requestedPathname);
-        if (forbidden) return forbidden;
-      }
-      const headers = isPresigned ? headersForPresignedPut(url, request.headers) : request.headers;
+      const headers = authorizeUpload(ctx, requestedPathname);
       const pathname = applyRandomSuffix(requestedPathname, headers);
       const uploadId = `local-mpu-${Date.now()}-${Math.random().toString(16).slice(2)}`;
       const key = pathname;
@@ -51,7 +43,7 @@ export default defineHandler({
         requestedPathname,
         pathname,
         key,
-        presigned: isPresigned,
+        presigned: Boolean(ctx.presign),
         headers: headersToObject(headers),
       }, null, 2));
 
@@ -60,12 +52,7 @@ export default defineHandler({
 
     if (action === 'upload') {
       const requestedPathname = pathnameFromRequest(url);
-      if (isPresignedUrlRequest(url)) {
-        ctx.presign = verifyPresignedRequest(url, 'put', { pathname: requestedPathname });
-      } else {
-        const forbidden = authorizeBlobWriteRequest(request, requestedPathname);
-        if (forbidden) return forbidden;
-      }
+      authorizeUpload(ctx, requestedPathname);
       const uploadId = requireHeader(request, 'x-mpu-upload-id');
       const partNumber = Number(requireHeader(request, 'x-mpu-part-number'));
       const blob = await request.blob();
@@ -81,14 +68,13 @@ export default defineHandler({
 
     if (action === 'complete') {
       const requestedPathname = pathnameFromRequest(url);
-      if (isPresignedUrlRequest(url)) {
-        ctx.presign = verifyPresignedRequest(url, 'put', { pathname: requestedPathname });
-      } else {
-        const forbidden = authorizeBlobWriteRequest(request, requestedPathname);
-        if (forbidden) return forbidden;
-      }
+      authorizeUpload(ctx, requestedPathname);
       const uploadId = requireHeader(request, 'x-mpu-upload-id');
       const uploadMetadata = await readJsonFile(path.join(uploadPath(uploadId), 'meta.json'));
+      if (uploadMetadata.requestedPathname !== requestedPathname ||
+          uploadMetadata.headers.authorization !== (request.headers.get('authorization') ?? undefined)) {
+        return blobErrorResponse(403);
+      }
       const pathname = uploadMetadata.pathname;
       const headers = headersFromStoredOptions(uploadMetadata.headers, request.headers);
       const ifMatchFailure = await validateIfMatchHeaders(pathname, headers);
@@ -110,7 +96,9 @@ export default defineHandler({
       const blob = new Blob(partBlobs, {
         type: headers.get('X-Content-Type') || 'application/octet-stream',
       });
-      if (ctx.presign) {
+      if (ctx.clientToken) {
+        assertClientUploadConstraints(ctx.clientToken, blob, headers);
+      } else if (ctx.presign) {
         assertPresignedPutConstraints(ctx.presign, url, blob, headers);
       }
       const metadata = createBlobMetadata({
@@ -124,8 +112,11 @@ export default defineHandler({
       await fs.rm(uploadPath(uploadId), { recursive: true, force: true });
 
       const result = putResultFromMetadata(metadata);
-      await notifyClientUploadCompleted(request, result);
-      await notifyPresignedUploadCompleted(url, result);
+      if (ctx.presign) {
+        await notifyPresignedUploadCompleted(url, result);
+      } else {
+        notifyClientUploadCompleted(ctx.clientToken, result);
+      }
 
       return Response.json(result);
     }

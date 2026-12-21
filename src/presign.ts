@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { HttpError, normalizeBlobPathname } from './handlers/common.ts';
+import { HttpError, contentTypeAllowed, normalizeBlobPathname } from './handlers/common.ts';
 import { parseObjectRequest } from './local-url.ts';
 import {
   deriveClientSigningToken,
@@ -165,11 +165,6 @@ function copyQueryToHeader(
 ) {
   const value = url.searchParams.get(queryName);
   if (value !== null) headers.set(headerName, map ? map(value) : value);
-}
-
-function contentTypeAllowed(contentType: string, allowed: string[]) {
-  const [type] = contentType.split('/');
-  return allowed.includes(contentType) || Boolean(type && allowed.includes(`${type}/*`));
 }
 
 function numberConstraint(value: string | null) {

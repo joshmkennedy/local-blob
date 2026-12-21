@@ -12,10 +12,9 @@ import {
   storeMetaPath,
   validateIfMatchHeaders,
   withPathnameFromRequest,
-  isPresignedUrlRequest,
-  authorizeBlobWriteRequest,
 } from './common.ts';
-import { assertPresignedPutConstraints, headersForPresignedPut, verifyPresignedRequest } from '../presign.ts';
+import { assertClientUploadConstraints, authorizeUpload } from './upload.ts';
+import { assertPresignedPutConstraints } from '../presign.ts';
 
 export default defineHandler({
   name: 'put',
@@ -26,14 +25,7 @@ export default defineHandler({
   async handle (ctx) {
     const { url, request } = ctx;
     const requestedPathname = requirePathname(ctx);
-    const isPresigned = isPresignedUrlRequest(url);
-    if (isPresigned) {
-      ctx.presign = verifyPresignedRequest(url, 'put', { pathname: requestedPathname });
-    } else {
-      const forbidden = authorizeBlobWriteRequest(request, requestedPathname);
-      if (forbidden) return forbidden;
-    }
-    const headers = isPresigned ? headersForPresignedPut(url, request.headers) : request.headers;
+    const headers = authorizeUpload(ctx, requestedPathname);
     const pathname = applyRandomSuffix(requestedPathname, headers);
     const ifMatchFailure = await validateIfMatchHeaders(pathname, headers);
     if (ifMatchFailure) return ifMatchFailure;
@@ -47,7 +39,9 @@ export default defineHandler({
     }
 
     const blob = await request.blob();
-    if (ctx.presign) {
+    if (ctx.clientToken) {
+      assertClientUploadConstraints(ctx.clientToken, blob, headers);
+    } else if (ctx.presign) {
       assertPresignedPutConstraints(ctx.presign, url, blob, headers);
     }
     const data = createBlobMetadata({
@@ -60,8 +54,11 @@ export default defineHandler({
     await persistBlob(pathname, blob, data);
 
     const result = putResultFromMetadata(data);
-    await notifyClientUploadCompleted(request, result);
-    await notifyPresignedUploadCompleted(url, result);
+    if (ctx.presign) {
+      await notifyPresignedUploadCompleted(url, result);
+    } else {
+      notifyClientUploadCompleted(ctx.clientToken, result);
+    }
 
     return Response.json(result);
   },

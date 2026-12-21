@@ -266,6 +266,10 @@ const blob = await uploadPresigned('avatar.txt', file, {
 });
 ```
 
+For client-token uploads, the emulator checks the declared content type and total size against the token before storing the object. This includes multipart uploads. It uses the token's `cacheControlMaxAge` for reads, defaulting to 30 days.
+
+Client-token callbacks run after storage and can arrive after the upload resolves. The emulator retries network failures and HTTP 429, 500, 502, 503 and 504 up to five times with short local delays. It logs final failures without failing the upload. Pending retries are lost on shutdown.
+
 For presigned uploads, callback token payloads are round-tripped through the signed URL query and delivered to the local callback route. In the local demo route, the callback payload includes the pathname, client payload, and multipart flag.
 
 Browser uploads from another local origin are supported. The emulator handles standard CORS preflights and opts in to Chrome private-network preflights when the browser sends `Access-Control-Request-Private-Network: true`.
@@ -296,6 +300,7 @@ Browser uploads from another local origin are supported. The emulator handles st
 
 The emulator returns Vercel Blob-style JSON errors for common cases:
 
+- `400 content_type_not_allowed` and `413 file_too_large` for client-token upload policy violations
 - `400 bad_request` for malformed requests and unsupported actions
 - `403 forbidden` for missing/invalid bearer auth, invalid presigned signatures, expired presigned URLs, wrong operation, wrong pathname, or wrong store
 - `404 not_found` for missing blobs
@@ -308,7 +313,7 @@ The emulator returns Vercel Blob-style JSON errors for common cases:
 - Real Vercel OIDC auth is not emulated; use local read-write bearer auth.
 - Transparent interception of production `*.blob.vercel-storage.com` hosts is not supported.
 - CDN behavior, propagation delays, regional storage behavior, billing semantics, and production cache invalidation are not emulated.
-- Full provider policy enforcement is not implemented beyond common Vercel Blob-style JSON errors (`bad_request`, `not_found`, `precondition_failed`, `forbidden`, `unknown_error`).
+- Full provider policy enforcement is not implemented for every token option. The emulator checks declared MIME types and does not inspect file contents.
 
 ## Local development
 
