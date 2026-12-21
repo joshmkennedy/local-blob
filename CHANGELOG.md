@@ -1,5 +1,11 @@
 # local-blobtastic
 
+## 0.2.2
+
+### Patch Changes
+
+- 943a7dc: Enforce client-token file size and content type limits for single and multipart uploads. Honor the token's cache lifetime and retry transient callback failures independently of the upload.
+
 ## 0.2.1
 
 ### Patch Changes

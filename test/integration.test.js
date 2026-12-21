@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { existsSync, rmSync } from 'node:fs';
 import test, { after, before } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
   BlobError,
+  BlobContentTypeNotAllowedError,
+  BlobFileTooLargeError,
   BlobNotFoundError,
   BlobPreconditionFailedError,
   completeMultipartUpload,
@@ -20,7 +23,7 @@ import {
   put,
   uploadPart,
 } from '@vercel/blob';
-import { generateClientTokenFromReadWriteToken, upload as clientUpload, uploadPresigned } from '@vercel/blob/client';
+import { put as clientPut, generateClientTokenFromReadWriteToken, upload as clientUpload, uploadPresigned } from '@vercel/blob/client';
 import {
   decodeDelegationToken,
   issueLocalSignedToken,
@@ -579,6 +582,125 @@ test('presigned verification core rejects invalid signatures scopes expiry and m
   }
 });
 
+const imagePolicy = {
+  allowedContentTypes: ['image/jpeg', 'image/png', 'image/webp'],
+  maximumSizeInBytes: 5 * 1024 * 1024,
+  cacheControlMaxAge: 604800,
+};
+
+for (const [folder, contentType, policy] of [
+  ['profile-images/originals', 'image/png', imagePolicy],
+  ['firm-logos/originals', 'image/jpeg', imagePolicy],
+  ['background-check-documents/firm', 'text/plain', {
+    allowedContentTypes: ['text/plain', 'application/pdf'],
+    maximumSizeInBytes: 10 * 1024 * 1024,
+    cacheControlMaxAge: 60,
+  }],
+  ['document-pdfs/code-of-conduct/new', 'application/pdf', {
+    allowedContentTypes: ['application/pdf'],
+    maximumSizeInBytes: 20 * 1024 * 1024,
+    cacheControlMaxAge: 60,
+  }],
+]) {
+  test(`client token enforces private upload policy for ${folder}`, async () => {
+    const pathname = `${folder}/test`;
+    const token = await generateClientTokenFromReadWriteToken({
+      token: TEST_TOKEN, pathname, ...policy, addRandomSuffix: false,
+    });
+    const options = { token, access: 'private', contentType };
+
+    await assert.rejects(clientPut(pathname, 'bad type', { ...options, contentType: 'text/html' }), BlobContentTypeNotAllowedError);
+    await assert.rejects(clientPut(pathname, Buffer.alloc(policy.maximumSizeInBytes + 1), options), BlobFileTooLargeError);
+    assert.equal((await fetch(`${BASE_URL}/${pathname}`)).status, 404);
+
+    const result = await clientPut(pathname, 'valid', options);
+    assert.equal(result.pathname, pathname);
+    const response = await fetch(result.url, { headers: { authorization: `Bearer ${TEST_TOKEN}` } });
+    assert.equal(await response.text(), 'valid');
+    assert.equal(response.headers.get('cache-control'), `max-age=${policy.cacheControlMaxAge}`);
+  });
+}
+
+test('multipart client token validates the assembled object and honors the cache lifetime', async () => {
+  const pathname = 'client-multipart-policy.txt';
+  const token = await generateClientTokenFromReadWriteToken({
+    token: TEST_TOKEN, pathname, allowedContentTypes: ['text/*'], maximumSizeInBytes: 4, cacheControlMaxAge: 60,
+  });
+  const options = { token, access: 'public', contentType: 'text/plain', multipart: true };
+  await assert.rejects(clientPut(pathname, '12345', options), BlobFileTooLargeError);
+  await assert.rejects(clientPut(pathname, '1234', { ...options, contentType: 'image/png' }), BlobContentTypeNotAllowedError);
+  const result = await clientPut(pathname, '1234', options);
+  const response = await fetch(result.url);
+  assert.equal(await response.text(), '1234');
+  assert.equal(response.headers.get('cache-control'), 'max-age=60');
+});
+
+test('a failed callback retries independently of the stored client upload', async (t) => {
+  const pathname = 'callback-retry.txt';
+  const callbacks = [];
+  const receiver = createServer(async (request, response) => {
+    const body = await new Response(request).json();
+    callbacks.push(body.payload);
+    response.writeHead(callbacks.length === 1 ? 500 : 200).end();
+  });
+  await new Promise(resolve => receiver.listen(0, '127.0.0.1', resolve));
+  t.after(() => receiver.close());
+
+  const token = await generateClientTokenFromReadWriteToken({
+    token: TEST_TOKEN, pathname,
+    onUploadCompleted: { callbackUrl: `http://127.0.0.1:${receiver.address().port}/`, tokenPayload: 'retry' },
+  });
+  const uploaded = await clientPut(pathname, 'once', { token, access: 'public', contentType: 'text/plain' });
+  assert.equal(await (await fetch(uploaded.url)).text(), 'once');
+  await waitForCondition(() => callbacks.length === 2);
+  assert.deepEqual(callbacks[0], callbacks[1]);
+  assert.equal(callbacks[0].blob.etag, uploaded.etag);
+  assert.equal(callbacks[0].tokenPayload, 'retry');
+});
+
+test('rejected files skip callbacks and an HTTP 400 callback is terminal', async (t) => {
+  const pathname = 'callback-terminal.txt';
+  let attempts = 0;
+  const receiver = createServer((request, response) => {
+    request.resume();
+    attempts++;
+    response.writeHead(400).end();
+  });
+  await new Promise(resolve => receiver.listen(0, '127.0.0.1', resolve));
+  t.after(() => receiver.close());
+
+  const token = await generateClientTokenFromReadWriteToken({
+    token: TEST_TOKEN, pathname, maximumSizeInBytes: 4,
+    onUploadCompleted: { callbackUrl: `http://127.0.0.1:${receiver.address().port}/` },
+  });
+  const options = { token, access: 'public', contentType: 'text/plain' };
+  await assert.rejects(clientPut(pathname, 'large', options), BlobFileTooLargeError);
+  const uploaded = await clientPut(pathname, 'once', options);
+  await waitForCondition(() => attempts > 0);
+  await sleep(500);
+  assert.equal(attempts, 1);
+  const response = await fetch(uploaded.url);
+  assert.equal(response.headers.get('cache-control'), 'max-age=2592000');
+  assert.equal(await response.text(), 'once');
+});
+
+async function waitForCondition(check) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (await check()) {
+      return;
+    }
+    await sleep(25);
+  }
+  assert.fail('Timed out waiting for upload callback');
+}
+
+async function waitForClientCallback(pathname) {
+  await waitForCondition(async () => {
+    const { completedUploads } = await (await fetch(`${BASE_URL}/client-upload-events`)).json();
+    return completedUploads.some(event => event.payload.blob.pathname === pathname);
+  });
+}
+
 test('real SDK client-token upload writes blobs and records upload-completed callbacks', async () => {
   const beforeEventsResponse = await fetch(`${BASE_URL}/client-upload-events`);
   assert.equal(beforeEventsResponse.status, 200);
@@ -595,6 +717,7 @@ test('real SDK client-token upload writes blobs and records upload-completed cal
   assert.equal(uploaded.contentType, 'text/plain');
   assert.equal(await (await fetch(uploaded.url)).text(), 'client upload body');
 
+  await waitForClientCallback(uploaded.pathname);
   const afterEventsResponse = await fetch(`${BASE_URL}/client-upload-events`);
   assert.equal(afterEventsResponse.status, 200);
   const afterEvents = (await afterEventsResponse.json()).completedUploads;
@@ -621,6 +744,7 @@ test('real SDK multipart client-token upload writes blobs and records upload-com
   assert.equal(uploaded.contentType, 'text/plain');
   assert.equal(await (await fetch(uploaded.url)).text(), 'client multipart body');
 
+  await waitForClientCallback(uploaded.pathname);
   const afterEvents = (await (await fetch(`${BASE_URL}/client-upload-events`)).json()).completedUploads;
   assert.equal(afterEvents.length, beforeEvents + 1);
   const latestPayload = afterEvents.at(-1).payload;

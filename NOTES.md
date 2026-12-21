@@ -36,8 +36,7 @@ Known gaps:
 
 - `@vercel/blob.get(pathname, { access })` is not locally emulated. The current SDK constructs a `https://<store>.<access>.blob.vercel-storage.com/<pathname>` URL and fetches it directly, instead of using `VERCEL_BLOB_API_URL`. For local message attachments, use the URL returned from `put()` or keep downloads behind the app's own `FileService`.
 - The local mock does not enforce all token constraints, quotas, content-type rules, or provider error semantics.
-- Client-token upload callbacks now fail loudly when callback signing is not
-  configured or the callback endpoint returns a non-2xx response.
+- Client-token upload callbacks run in the background. Pending retries are lost when the emulator stops.
 - Pathname and list-prefix normalization rejects traversal attempts, including
   encoded `..` segments passed through SDK-style query parameters.
 

@@ -1,3 +1,5 @@
+import type { DecodedClientTokenPayload } from '@vercel/blob/client';
+import { setTimeout as sleep } from 'node:timers/promises';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -13,6 +15,7 @@ export type BlobContext = {
   request: Request;
   objectRequest?: ObjectRequestInfo | null;
   presign?: any;
+  clientToken?: DecodedClientTokenPayload;
   route?: string;
   pathname?: string;
 };
@@ -36,6 +39,8 @@ export interface Handler {
 
 export type BlobErrorCode =
   | 'bad_request'
+  | 'content_type_not_allowed'
+  | 'file_too_large'
   | 'not_found'
   | 'precondition_failed'
   | 'forbidden'
@@ -46,11 +51,11 @@ export class HttpError extends Error {
   code: BlobErrorCode;
 
   constructor(
-    message: string,
+    message: string | undefined,
     status = 500,
     code: BlobErrorCode = blobErrorCodeFromStatus(status)
   ) {
-    super(message);
+    super(message ?? defaultBlobErrorMessage(code));
     this.status = status;
     this.code = code;
   }
@@ -82,6 +87,10 @@ export function blobErrorCodeFromStatus(status: number): BlobErrorCode {
 
 function defaultBlobErrorMessage(code: BlobErrorCode) {
   switch (code) {
+    case 'content_type_not_allowed':
+      return 'Content type is not allowed by this client token.';
+    case 'file_too_large':
+      return 'Blob exceeds maximum size allowed by this client token.';
     case 'bad_request':
       return 'Bad request';
     case 'not_found':
@@ -190,17 +199,6 @@ export function hasReadWriteAccess(request: Request) {
 
 export function authorizeReadWriteRequest(request: Request) {
   return hasReadWriteAccess(request) ? null : blobErrorResponse(403);
-}
-
-export function authorizeBlobWriteRequest(request: Request, pathname: string) {
-  if (hasReadWriteAccess(request)) return null;
-
-  const token = bearerTokenFromRequest(request);
-  if (token?.startsWith('vercel_blob_client_')) {
-    return validateClientUploadToken(token, pathname);
-  }
-
-  return blobErrorResponse(403);
 }
 
 export function authorizeBlobRead(metadata: any, request: Request, presign?: any) {
@@ -355,18 +353,20 @@ export function putResultFromMetadata(metadata: any) {
   };
 }
 
-export async function notifyClientUploadCompleted(
-  request: Request,
+const retryableCallbackStatuses = new Set([429, 500, 502, 503, 504]);
+
+export function notifyClientUploadCompleted(
+  token: DecodedClientTokenPayload | undefined,
   blobResult: ReturnType<typeof putResultFromMetadata>
 ) {
-  const token = bearerTokenFromRequest(request);
-  if (!token?.startsWith('vercel_blob_client_')) return;
+  const callback = token?.onUploadCompleted;
+  if (!callback?.callbackUrl) {
+    return;
+  }
 
-  const payload = decodeClientTokenPayload(token);
-  const callback = payload?.onUploadCompleted;
-  if (!callback?.callbackUrl) return;
-
-  await sendUploadCompletedCallback(callback.callbackUrl, blobResult, callback.tokenPayload ?? null, true);
+  // The object is already stored. A webhook failure must never trigger another PUT.
+  void sendUploadCompletedCallback(callback.callbackUrl, blobResult, callback.tokenPayload ?? null, true)
+    .catch(error => console.error('Upload callback failed for', blobResult.pathname, error.message));
 }
 
 export async function notifyPresignedUploadCompleted(
@@ -374,7 +374,9 @@ export async function notifyPresignedUploadCompleted(
   blobResult: ReturnType<typeof putResultFromMetadata>
 ) {
   const callbackUrl = url.searchParams.get('vercel-blob-callback-url');
-  if (!callbackUrl) return;
+  if (!callbackUrl) {
+    return;
+  }
 
   await sendUploadCompletedCallback(
     callbackUrl,
@@ -410,18 +412,35 @@ async function sendUploadCompletedCallback(
       .digest('hex');
   }
 
-  const response = await fetch(callbackUrl, {
-    method: 'POST',
-    headers,
-    body: bodyText,
-  });
+  const retries = signWithReadWriteToken ? 5 : 0;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (attempt > 0) {
+      await sleep(250 * 2 ** (attempt - 1));
+    }
 
-  if (!response.ok) {
-    const responseBody = await response.text().catch(() => '');
-    throw new HttpError(
-      `Client upload callback failed: ${response.status} ${response.statusText}${responseBody ? ` - ${responseBody}` : ''}`,
-      502
-    );
+    let response: Response;
+    try {
+      response = await fetch(callbackUrl, {
+        method: 'POST',
+        headers,
+        body: bodyText,
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch (error) {
+      if (attempt === retries) {
+        throw error;
+      }
+      continue;
+    }
+
+    await response.body?.cancel();
+    if (response.ok) {
+      return;
+    }
+
+    if (!retryableCallbackStatuses.has(response.status) || attempt === retries) {
+      throw new HttpError(`Upload callback returned HTTP ${response.status}`, 502);
+    }
   }
 }
 
@@ -431,46 +450,46 @@ export function bearerTokenFromRequest(request: Request) {
   return match?.[1];
 }
 
-function validateClientUploadToken(token: string, pathname: string) {
-  const match = token.match(/^vercel_blob_client_([^_]+)_(.+)$/);
+export function validateClientUploadToken(request: Request, pathname: string): DecodedClientTokenPayload {
+  const match = bearerTokenFromRequest(request)?.match(/^vercel_blob_client_([^_]+)_(.+)$/);
   if (!match) {
-    return blobErrorResponse(403);
+    throw new HttpError('Invalid client token.', 403);
   }
 
   const [, storeId, encodedToken] = match;
   if (storeId !== resolveLocalConfig().storeId) {
-    return blobErrorResponse(403);
+    throw new HttpError('Invalid client token.', 403);
   }
 
   const decodedToken = Buffer.from(encodedToken, 'base64').toString();
   const [signature, encodedPayload] = decodedToken.split('.');
   if (!signature || !encodedPayload) {
-    return blobErrorResponse(403);
+    throw new HttpError('Invalid client token.', 403);
   }
 
   const expectedSignature = createHmac('sha256', resolveLocalConfig().readWriteToken)
     .update(encodedPayload)
     .digest('hex');
   if (!safeEqual(signature, expectedSignature)) {
-    return blobErrorResponse(403);
+    throw new HttpError('Invalid client token.', 403);
   }
 
-  let payload: any;
+  let payload: DecodedClientTokenPayload;
   try {
     payload = JSON.parse(Buffer.from(encodedPayload, 'base64').toString());
   } catch {
-    return blobErrorResponse(403);
+    throw new HttpError('Invalid client token.', 403);
   }
 
   if (Number.isFinite(payload.validUntil) && Date.now() > payload.validUntil) {
-    return blobErrorResponse(403, 'Token expired');
+    throw new HttpError('Token expired', 403);
   }
 
   if (payload.pathname && normalizeBlobPathname(payload.pathname) !== normalizeBlobPathname(pathname)) {
-    return blobErrorResponse(403, `"pathname" ${pathname} does not match the token payload.`);
+    throw new HttpError('Pathname does not match the token payload.', 403);
   }
 
-  return null;
+  return payload;
 }
 
 function safeEqual(actual: string, expected: string) {
@@ -479,16 +498,13 @@ function safeEqual(actual: string, expected: string) {
   return actualBuffer.length === expectedBuffer.length && timingSafeEqual(actualBuffer, expectedBuffer);
 }
 
-function decodeClientTokenPayload(token: string): any | null {
-  const [, , , , encodedToken] = token.split('_');
-  if (!encodedToken) return null;
-
-  const [, encodedPayload] = Buffer.from(encodedToken, 'base64')
-    .toString()
-    .split('.');
-  if (!encodedPayload) return null;
-
-  return JSON.parse(Buffer.from(encodedPayload, 'base64').toString());
+export function contentTypeAllowed(contentType: string, allowed: string[]) {
+  const mime = contentType.split(';')[0].trim().toLowerCase();
+  const [type] = mime.split('/');
+  return allowed.some(value => {
+    const pattern = value.trim().toLowerCase();
+    return pattern === mime || pattern === `${type}/*`;
+  });
 }
 
 function encodeStoredPathname(pathname: string) {
